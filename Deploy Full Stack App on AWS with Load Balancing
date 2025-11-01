@@ -1,0 +1,116 @@
+backend/
+ ├─ package.json
+ ├─ server.js   # Express app listens on PORT (default 3000)
+ └─ ...
+server.js (basic):
+
+js
+Copy code
+const express = require('express');
+const app = express();
+const PORT = process.env.PORT || 3000;
+
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.get('/', (req, res) => res.json({ message: 'Hello from backend' }));
+
+app.listen(PORT, () => console.log(`Server on ${PORT}`));
+EC2 user data for Backend (auto provisions on boot)
+This script installs Node, clones repo, installs deps, runs pm2 to manage the process. Replace GIT_REPO with your repo URL.
+
+bash
+Copy code
+#!/bin/bash
+# Backend user-data (Amazon Linux 2 / Ubuntu variant may require apt-get)
+# For Amazon Linux 2:
+yum update -y
+curl -sL https://rpm.nodesource.com/setup_18.x | bash -
+yum install -y nodejs git
+npm install -g pm2
+
+# Optional: create app user
+useradd -m appuser
+cd /home/appuser
+sudo -u appuser git clone https://github.com/your-org/backend.git app
+cd app
+
+# install & start
+sudo -u appuser npm install
+sudo -u appuser pm2 start server.js --name backend --watch
+pm2 save
+
+# expose logs to cloudwatch (optional) or set up logrotate
+Notes:
+
+If using Ubuntu, replace package manager commands (apt-get update && apt-get install -y nodejs git).
+
+For private repos, use an IAM role with CodeCommit or add deploy key.
+
+EC2 user data for Frontend (React) — serve via nginx
+Assumes build/ produced by npm run build is committed or repo builds on instance.
+
+bash
+Copy code
+#!/bin/bash
+# Frontend user-data (Amazon Linux 2)
+yum update -y
+yum install -y git nginx nodejs npm
+# Or install Node 18 similarly via nodesource if needed
+cd /usr/share/nginx/html
+# remove default content
+rm -rf ./*
+
+# clone/build your react app
+git clone https://github.com/your-org/frontend.git /tmp/frontend
+cd /tmp/frontend
+npm install
+npm run build
+
+# copy build to nginx
+cp -r build/* /usr/share/nginx/html/
+systemctl enable nginx
+systemctl start nginx
+Alternative: Build locally and upload build/ to S3, then sync on boot.
+
+Security Group configuration (recommended)
+SG-ALB: inbound HTTP (80) / HTTPS (443) from 0.0.0.0/0. Outbound All (default).
+
+SG-Backend: inbound TCP 3000 from SG-ALB only (set source as SG-ALB id). Outbound All.
+
+SG-Frontend: inbound HTTP 80 from 0.0.0.0/0.
+
+This prevents direct public access to backend instances — only ALB may reach them.
+
+Create ALB & Target Group (CLI sample)
+Below are abbreviated AWS CLI commands; substitute variables and ARNs:
+
+Create a target group for the backend (HTTP, port 3000, health check path /health):
+
+bash
+Copy code
+aws elbv2 create-target-group \
+  --name backend-tg \
+  --protocol HTTP \
+  --port 3000 \
+  --vpc-id vpc-xxxxxx \
+  --health-check-protocol HTTP \
+  --health-check-path /health \
+  --health-check-interval-seconds 15 \
+  --health-check-timeout-seconds 5 \
+  --healthy-threshold-count 2 \
+  --unhealthy-threshold-count 2
+Create the ALB (requires subnets in at least two AZs):
+
+aws elbv2 create-load-balancer \
+  --name my-app-alb \
+  --subnets subnet-aaa subnet-bbb \
+  --security-groups sg-alb-id
+Create listener (port 80) to forward to backend target group:
+
+aws elbv2 create-listener \
+  --load-balancer-arn <ALB_ARN> \
+  --protocol HTTP \
+  --port 80 \
+  --default-actions Type=forward,TargetGroupArn=<TG_ARN>
+Register targets (backend EC2 instance ids):
+
+aws elbv2 register-targets --target-group-arn <TG_ARN> --targets Id=i-aaa Id=i-bbb
